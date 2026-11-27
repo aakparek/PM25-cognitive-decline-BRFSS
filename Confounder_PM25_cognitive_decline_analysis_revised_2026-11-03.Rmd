@@ -1,0 +1,644 @@
+---
+title: "PM2.5 levels and subjective cognitive decline"
+author: "Aakash Parekh and Dr. Erik Parker"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: yes
+    toc_float: yes
+    toc_depth: 2
+    code_folding: hide
+    df_print: kable
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+```{=html}
+<style>
+pre {
+  overflow-x: auto;
+}
+pre code {
+  word-wrap: normal;
+  white-space: pre;
+}
+</style>
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+
+library(tidyverse)
+library(lmerTest)
+library(gtsummary)
+library(broom.mixed)
+library(openxlsx)
+
+# ---- Paths -----------------------------------------------------------------
+#data_path <- "~/Desktop/CH internship/New versions BRFSS data"
+data_path <- "/Users/erikpark/Library/CloudStorage/OneDrive-SharedLibraries-IndianaUniversity/[Sec-E] BL-SPH-BCC - Documents/Projects/Commodore, Sarah/ENDURE ViCTER 2025/Akash abstract/Data"
+output_path <- file.path(data_path, "analysis_outputs")
+dir.create(output_path, recursive = TRUE, showWarnings = FALSE)
+
+scd_file <- file.path(
+  data_path,
+  "cognitive_decline_by_state_2015_to_2023.csv"
+)
+pm25_file <- file.path(data_path, "pm25_all_states_years.csv")
+confounder_file <- file.path(
+  data_path,
+  "state_confounders_2015_2023 2026-11-03.csv"
+)
+
+required_files <- c(scd_file, pm25_file, confounder_file)
+missing_files <- required_files[!file.exists(required_files)]
+if (length(missing_files) > 0) {
+  stop(
+    "The following input files were not found:\n",
+    paste(missing_files, collapse = "\n")
+  )
+}
+
+normalize_state_name <- function(x) {
+  x %>%
+    as.character() %>%
+    str_squish() %>%
+    str_to_title()
+}
+
+rename_state_column <- function(dat) {
+  if ("StateName" %in% names(dat)) {
+    return(dat)
+  }
+
+  candidates <- names(dat)[
+    str_to_lower(names(dat)) %in% c("state_name", "statename")
+  ]
+
+  if (length(candidates) != 1) {
+    stop("Could not identify a unique state-name column.")
+  }
+
+  names(dat)[names(dat) == candidates] <- "StateName"
+  dat
+}
+
+assert_unique_state_year <- function(dat, object_name) {
+  duplicates <- dat %>%
+    count(StateName, Year, name = "n") %>%
+    filter(n > 1)
+
+  if (nrow(duplicates) > 0) {
+    stop(
+      object_name,
+      " contains duplicate StateName-Year rows. Resolve them before joining."
+    )
+  }
+
+  invisible(dat)
+}
+
+covariates <- c(
+  "pct_age65plus",
+  "pct_depression",
+  "pct_current_smoker",
+  "pct_stroke",
+  "pct_lowedu",
+  "pct_lowincome",
+  "pct_nonwhite"
+)
+
+lag_variables <- c("PM25_lag1", "PM25_lag2", "PM25_lag3")
+lag_labels <- c("1-year lag", "2-year lag", "3-year lag")
+
+# ---- SCD outcome data: observed values only ---------------------------------
+Total_Cog_Decline <- read_csv(scd_file, show_col_types = FALSE) %>%
+  rename_state_column()
+
+year_columns <- names(Total_Cog_Decline)[
+  str_detect(names(Total_Cog_Decline), "^X?20(15|16|17|18|19|20|21|22|23)$")
+]
+
+if (length(year_columns) == 0) {
+  stop("No 2015-2023 SCD year columns were found in the outcome file.")
+}
+
+Total_Cog_Decline_long <- Total_Cog_Decline %>%
+  pivot_longer(
+    cols = all_of(year_columns),
+    names_to = "Year",
+    names_pattern = "^X?(\\d{4})$",
+    values_to = "MeanCognitiveDecline"
+  ) %>%
+  transmute(
+    StateName = normalize_state_name(StateName),
+    Year = as.integer(Year),
+    MeanCognitiveDecline = as.numeric(MeanCognitiveDecline)
+  ) %>%
+  filter(Year >= 2015, Year <= 2023)
+
+assert_unique_state_year(Total_Cog_Decline_long, "SCD outcome data")
+
+# Sensitivity set: jurisdictions with at least three observed SCD estimates.
+state_data_counts <- Total_Cog_Decline_long %>%
+  group_by(StateName) %>%
+  summarise(
+    years_with_data = sum(!is.na(MeanCognitiveDecline)),
+    .groups = "drop"
+  )
+
+states_with_enough_data <- state_data_counts %>%
+  filter(years_with_data >= 3) %>%
+  pull(StateName)
+
+Total_Cog_Decline_long_filtered <- Total_Cog_Decline_long %>%
+  filter(StateName %in% states_with_enough_data)
+
+# Missingness is described rather than imputed. "Expected" is the number of
+# jurisdictions represented as rows in the supplied outcome file.
+n_expected_jurisdictions <- n_distinct(Total_Cog_Decline_long$StateName)
+
+missingness_by_year <- Total_Cog_Decline_long %>%
+  group_by(Year) %>%
+  summarise(
+    jurisdictions_expected = n_expected_jurisdictions,
+    jurisdictions_reporting = sum(!is.na(MeanCognitiveDecline)),
+    missing_n = jurisdictions_expected - jurisdictions_reporting,
+    missing_pct = 100 * missing_n / jurisdictions_expected,
+    .groups = "drop"
+  )
+
+# ---- PM2.5 state-year data and exact calendar-year lags ----------------------
+pm25_all_states_years <- read_csv(pm25_file, show_col_types = FALSE) %>%
+  rename_state_column() %>%
+  select(-any_of(c("State.Code", "state_code"))) %>%
+  transmute(
+    StateName = normalize_state_name(StateName),
+    Year = as.integer(Year),
+    Mean_PM25 = as.numeric(Mean_PM25)
+  )
+
+assert_unique_state_year(pm25_all_states_years, "PM2.5 data")
+
+# Completing the yearly sequence prevents lag() from treating the previous
+# available row as the previous calendar year when a PM2.5 year is absent.
+pm25_all_states_years <- pm25_all_states_years %>%
+  group_by(StateName) %>%
+  complete(Year = full_seq(Year, period = 1)) %>%
+  arrange(StateName, Year) %>%
+  mutate(
+    PM25_lag1 = lag(Mean_PM25, n = 1),
+    PM25_lag2 = lag(Mean_PM25, n = 2),
+    PM25_lag3 = lag(Mean_PM25, n = 3)
+  ) %>%
+  ungroup()
+
+# ---- Corrected weighted BRFSS state-year covariates --------------------------
+state_confounders <- read_csv(
+  confounder_file,
+  show_col_types = FALSE
+) %>%
+  rename_state_column() %>%
+  mutate(
+    StateName = normalize_state_name(StateName),
+    Year = as.integer(Year)
+  )
+
+missing_covariates <- setdiff(covariates, names(state_confounders))
+if (length(missing_covariates) > 0) {
+  stop(
+    "The corrected confounder file is missing: ",
+    paste(missing_covariates, collapse = ", "),
+    ". Run Confounding_work_revised.R first."
+  )
+}
+
+assert_unique_state_year(state_confounders, "BRFSS covariate data")
+
+# Restrict descriptive covariate summaries to the jurisdiction-years represented
+# in the supplied SCD file.
+state_confounders_analysis <- state_confounders %>%
+  semi_join(
+    Total_Cog_Decline_long %>% distinct(StateName, Year),
+    by = c("StateName", "Year")
+  )
+
+# ---- Merge observed outcome, exposure, and covariates ------------------------
+merged_long_data <- Total_Cog_Decline_long %>%
+  left_join(pm25_all_states_years, by = c("StateName", "Year")) %>%
+  left_join(state_confounders, by = c("StateName", "Year"))
+
+filtered_merged_long_data <- Total_Cog_Decline_long_filtered %>%
+  left_join(pm25_all_states_years, by = c("StateName", "Year")) %>%
+  left_join(state_confounders, by = c("StateName", "Year"))
+
+# Report unmatched state-years so name or coverage problems are visible.
+join_check <- merged_long_data %>%
+  summarise(
+    observed_scd_rows = sum(!is.na(MeanCognitiveDecline)),
+    observed_scd_missing_pm25 = sum(
+      !is.na(MeanCognitiveDecline) & is.na(Mean_PM25)
+    ),
+    observed_scd_missing_any_covariate = sum(
+      !is.na(MeanCognitiveDecline) &
+        if_any(all_of(covariates), is.na)
+    )
+  )
+
+# ---- Model helpers -----------------------------------------------------------
+# Each unadjusted model is fit on exactly the same complete-case rows as its
+# adjusted counterpart. This makes attenuation comparisons interpretable as
+# model adjustment rather than a change in analytic sample.
+prepare_model_data <- function(dat, lag_variable) {
+  required <- c(
+    "StateName", "Year", "MeanCognitiveDecline", lag_variable, covariates
+  )
+
+  dat %>%
+    select(all_of(required)) %>%
+    mutate(
+      outcome_percentage_points = 100 * MeanCognitiveDecline,
+      year_centered = Year - 2015,
+      PM25_lag = .data[[lag_variable]]
+    ) %>%
+    filter(
+      if_all(
+        all_of(c(
+          "outcome_percentage_points", "year_centered", "PM25_lag",
+          covariates
+        )),
+        ~ !is.na(.x) & is.finite(.x)
+      )
+    ) %>%
+    mutate(StateName = factor(StateName)) %>%
+    droplevels()
+}
+
+fit_model_pair <- function(dat, lag_variable) {
+  model_data <- prepare_model_data(dat, lag_variable)
+
+  if (nrow(model_data) == 0 || n_distinct(model_data$StateName) < 2) {
+    stop("Insufficient complete data to fit ", lag_variable, ".")
+  }
+
+  control <- lmerControl(
+    optimizer = "bobyqa",
+    optCtrl = list(maxfun = 200000)
+  )
+
+  unadjusted <- lmer(
+    outcome_percentage_points ~ year_centered + PM25_lag +
+      (1 | StateName),
+    data = model_data,
+    REML = TRUE,
+    na.action = na.fail,
+    control = control
+  )
+
+  adjusted <- lmer(
+    outcome_percentage_points ~ year_centered + PM25_lag +
+      pct_age65plus + pct_depression + pct_current_smoker +
+      pct_stroke + pct_lowedu + pct_lowincome + pct_nonwhite +
+      (1 | StateName),
+    data = model_data,
+    REML = TRUE,
+    na.action = na.fail,
+    control = control
+  )
+  
+  
+  sensitivity <- lmer(
+    outcome_percentage_points ~ year_centered + PM25_lag +
+      pct_age65plus + pct_current_smoker + 
+      pct_lowedu + pct_lowincome + pct_nonwhite +
+      (1 | StateName),
+    data = model_data,
+    REML = TRUE,
+    na.action = na.fail,
+    control = control
+  )
+
+  list(
+    data = model_data,
+    unadjusted = unadjusted,
+    adjusted = adjusted,
+    sensitivity = sensitivity
+  )
+}
+
+fit_lag_set <- function(dat) {
+  set_names(
+    map(lag_variables, ~ fit_model_pair(dat, .x)),
+    lag_labels
+  )
+}
+
+convergence_message <- function(model) {
+  messages <- model@optinfo$conv$lme4$messages
+  if (is.null(messages)) "OK" else paste(messages, collapse = "; ")
+}
+
+model_diagnostics <- function(model_set, dataset_label) {
+  imap_dfr(model_set, function(pair, lag_label) {
+    tibble(
+      dataset = dataset_label,
+      lag = lag_label,
+      n_state_years = nrow(pair$data),
+      n_jurisdictions = n_distinct(pair$data$StateName),
+      unadjusted_singular = isSingular(pair$unadjusted, tol = 1e-4),
+      adjusted_singular = isSingular(pair$adjusted, tol = 1e-4),
+      sen_singular = isSingular(pair$sensitivity, tol = 1e-4),
+      unadjusted_convergence = convergence_message(pair$unadjusted),
+      adjusted_convergence = convergence_message(pair$adjusted),
+      sen_convergence = convergence_message(pair$sensitivity)
+    )
+  })
+}
+
+tidy_lmer <- function(x, ...) {
+  broom.mixed::tidy(x, effects = "fixed", ...)
+}
+
+make_model_table <- function(model_set, model_type = c("adjusted", "unadjusted", "sensitivity")) {
+  model_type <- match.arg(model_type)
+
+  model_labels <- if (model_type == "adjusted") {
+    list(
+      year_centered ~ "Calendar year (per year)",
+      PM25_lag ~ "PM2.5 (per 1 microgram/m^3)",
+      pct_age65plus ~ "Adults age 65+ (%)",
+      pct_depression ~ "History of depression (%)",
+      pct_current_smoker ~ "Current smoker (%)",
+      pct_stroke ~ "History of stroke (%)",
+      pct_lowedu ~ "Less than high school education (%)",
+      pct_lowincome ~ "Annual household income below $25,000 (%)",
+      pct_nonwhite ~ "Non-White population (%)"
+    )
+  } else if (model_type == "sensitivity") {
+    list(
+      year_centered ~ "Calendar year (per year)",
+      PM25_lag ~ "PM2.5 (per 1 microgram/m^3)",
+      pct_age65plus ~ "Adults age 65+ (%)",
+      pct_current_smoker ~ "Current smoker (%)",
+      pct_lowedu ~ "Less than high school education (%)",
+      pct_lowincome ~ "Annual household income below $25,000 (%)",
+      pct_nonwhite ~ "Non-White population (%)"
+    )
+  }
+  else {
+    list(
+      year_centered ~ "Calendar year (per year)",
+      PM25_lag ~ "PM2.5 (per 1 microgram/m^3)"
+    )
+  }
+
+  tables <- map(model_set, function(pair) {
+    tbl_regression(
+      pair[[model_type]],
+      tidy_fun = tidy_lmer,
+      pvalue_fun = ~ style_pvalue(.x, digits = 3),
+      label = model_labels
+    ) %>%
+      bold_labels() %>%
+      bold_p()
+  })
+
+  tbl_merge(
+    tbls = tables,
+    tab_spanner = paste0("**", names(model_set), "**")
+  )
+}
+
+extract_pm25_results <- function(model_set, dataset_label) {
+  imap_dfr(model_set, function(pair, lag_label) {
+    map_dfr(c("adjusted", "unadjusted", "sensitivity"), function(model_type) {
+      broom.mixed::tidy(
+        pair[[model_type]],
+        effects = "fixed",
+        conf.int = TRUE
+      ) %>%
+        filter(term == "PM25_lag") %>%
+        transmute(
+          dataset = dataset_label,
+          lag = lag_label,
+          model = model_type,
+          n_state_years = nrow(pair$data),
+          n_jurisdictions = n_distinct(pair$data$StateName),
+          estimate,
+          std_error = std.error,
+          conf_low = conf.low,
+          conf_high = conf.high,
+          p_value = p.value
+        )
+    })
+  })
+}
+
+```
+
+# Data checks and descriptive summaries
+
+## SCD outcome availability
+
+```{r missingness-table}
+missingness_by_year
+
+write_csv(
+  missingness_by_year,
+  file.path(output_path, "scd_missingness_by_year.csv")
+)
+```
+
+## Join and coverage check
+
+```{r join-check}
+join_check
+```
+
+## Corrected state-year covariate summary
+
+The percentages below are weighted with the annual BRFSS final respondent
+weight and are calculated among respondents aged 45 years or older.
+
+```{r confounder-summary}
+confounder_summary <- state_confounders_analysis %>%
+  select(all_of(covariates)) %>%
+  tbl_summary(
+    statistic = list(all_continuous() ~ "{mean} ({sd})"),
+    label = list(
+      pct_age65plus ~ "% Age 65+",
+      pct_depression ~ "% With depression history",
+      pct_current_smoker ~ "% Current smoker",
+      pct_stroke ~ "% With stroke history",
+      pct_lowedu ~ "% Less than high school education",
+      pct_lowincome ~ "% Annual household income below $25,000",
+      pct_nonwhite ~ "% Non-White"
+    ),
+    digits = all_continuous() ~ 1
+  ) %>%
+  bold_labels()
+
+confounder_summary
+```
+
+
+# Plot of both cognitive decline and PM 2.5
+
+```{r, fig.width=12, fig.height=10}
+
+
+merged_long_data_interp <- merged_long_data %>%
+  group_by(StateName) %>%
+  arrange(Year) %>%
+  mutate(InterpolatedLine = zoo::na.approx(MeanCognitiveDecline, Year, na.rm = FALSE)) %>% # fill in points between known values using linear interpolation
+  ungroup()
+
+
+merged_long_data_interp %>% # take the data
+  ggplot(aes(x = Year, color = Mean_PM25)) + # make a ggplot with year on the x, color by PM25 value
+  geom_line(aes(y = InterpolatedLine)) + # line of interpolated value
+  geom_point(aes(y = MeanCognitiveDecline)) + # points for observed cognitive decline values
+  facet_wrap(~ StateName) + # facet plot by state
+  viridis::scale_color_viridis(option = "plasma") + # use a diverging color palette for mean PM 2.5 values
+  theme_minimal() +
+  labs(x = "Year", y = "Mean cognitive decline", color = "Mean PM 2.5") +
+  theme(axis.text.x = element_text(angle=45, vjust = 0.5)) # angle year labels to prevent overlap
+
+
+```
+
+
+# Primary adjusted models
+
+Models use observed SCD outcomes only. State is included as a random intercept,
+calendar year is a fixed effect, and each PM2.5 lag is evaluated in a separate
+model. Estimates for PM2.5 are percentage-point differences in state-level SCD
+prevalence per 1 microgram/m^3 higher PM2.5 concentration.
+
+## All available observed state-years
+
+```{r fit-full-models}
+models_full <- fit_lag_set(merged_long_data)
+
+full_adjusted_table <- make_model_table(models_full, "adjusted")
+full_adjusted_table
+
+write.xlsx(
+  as_tibble(full_adjusted_table),
+  file.path(output_path, "table_primary_adjusted_all_available.xlsx"),
+  overwrite = TRUE
+)
+```
+
+## Sensitivity analysis: jurisdictions with at least three observed SCD years
+
+```{r fit-filtered-models}
+models_filtered <- fit_lag_set(filtered_merged_long_data)
+
+filtered_adjusted_table <- make_model_table(models_filtered, "adjusted")
+filtered_adjusted_table
+
+write.xlsx(
+  as_tibble(filtered_adjusted_table),
+  file.path(output_path, "table_sensitivity_adjusted_three_plus_years.xlsx"),
+  overwrite = TRUE
+)
+```
+
+# Sensitivity models without depression and stroke
+
+These are adjusted models which don't have history of depression or stroke.
+
+## All available observed state-years
+
+```{r fit-sen-models}
+sen_adjusted_table <- make_model_table(models_full, "sensitivity")
+sen_adjusted_table
+
+write.xlsx(
+  as_tibble(sen_adjusted_table),
+  file.path(output_path, "table_sen_adjusted_all_available.xlsx"),
+  overwrite = TRUE
+)
+```
+
+## Sensitivity analysis: jurisdictions with at least three observed SCD years
+
+```{r fit-filtered-sen-models}
+filtered_adjusted_sen_table <- make_model_table(models_filtered, "sensitivity")
+filtered_adjusted_sen_table
+
+write.xlsx(
+  as_tibble(filtered_adjusted_sen_table),
+  file.path(output_path, "table_sensitivity_adjusted_sen_three_plus_years.xlsx"),
+  overwrite = TRUE
+)
+```
+
+# Secondary unadjusted models
+
+The unadjusted model for each lag uses the same state-year rows as the
+corresponding adjusted model.
+
+## All available observed state-years
+
+```{r full-unadjusted-table}
+full_unadjusted_table <- make_model_table(models_full, "unadjusted")
+full_unadjusted_table
+
+write.xlsx(
+  as_tibble(full_unadjusted_table),
+  file.path(output_path, "table_secondary_unadjusted_all_available.xlsx"),
+  overwrite = TRUE
+)
+```
+
+## Sensitivity analysis: jurisdictions with at least three observed SCD years
+
+```{r filtered-unadjusted-table}
+filtered_unadjusted_table <- make_model_table(models_filtered, "unadjusted")
+filtered_unadjusted_table
+
+write.xlsx(
+  as_tibble(filtered_unadjusted_table),
+  file.path(output_path, "table_secondary_unadjusted_three_plus_years.xlsx"),
+  overwrite = TRUE
+)
+```
+
+
+
+```{r model-results-diagnostics, eval=FALSE}
+
+# Model results and diagnostics
+
+
+pm25_results <- bind_rows(
+  extract_pm25_results(models_full, "All available observed state-years"),
+  extract_pm25_results(
+    models_filtered,
+    "Jurisdictions with at least three observed SCD years"
+  )
+)
+
+diagnostics <- bind_rows(
+  model_diagnostics(models_full, "All available observed state-years"),
+  model_diagnostics(
+    models_filtered,
+    "Jurisdictions with at least three observed SCD years"
+  )
+)
+
+pm25_results
+diagnostics
+
+write_csv(
+  pm25_results,
+  file.path(output_path, "pm25_model_results.csv")
+)
+write_csv(
+  diagnostics,
+  file.path(output_path, "model_diagnostics.csv")
+)
+```
